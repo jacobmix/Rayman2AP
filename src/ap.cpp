@@ -1,6 +1,11 @@
 #include "ap.h"
 #include "mod.h"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#pragma comment(lib, "User32.lib")
 #include <string>
 #include <sstream>
 #include <unordered_map>
@@ -46,6 +51,80 @@ std::vector<std::string> levelIds;
 std::unordered_map<int, std::vector<int>> levelChains;
 BitSet unlockedChecks;
 
+// Keep this in sync with worlds/rayman2/archipelago.json.
+constexpr int CLIENT_WORLD_VERSION[3] = { 1, 5, 0 };
+constexpr const char* CLIENT_WORLD_VERSION_STRING = "1.5.0";
+HWND gameWindow = nullptr;
+std::string originalWindowTitle;
+bool originalWindowTitleCaptured = false;
+
+BOOL CALLBACK findGameWindow(HWND window, LPARAM parameter) {
+    DWORD processId = 0;
+    GetWindowThreadProcessId(window, &processId);
+    if (processId == GetCurrentProcessId() && IsWindowVisible(window) && GetWindow(window, GW_OWNER) == nullptr) {
+        *reinterpret_cast<HWND*>(parameter) = window;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+void updateGameWindowTitle(const std::string& hostVersion) {
+    if (gameWindow == nullptr || !IsWindow(gameWindow)) {
+        gameWindow = nullptr;
+        EnumWindows(findGameWindow, reinterpret_cast<LPARAM>(&gameWindow));
+    }
+    if (gameWindow == nullptr) return;
+
+    if (!originalWindowTitleCaptured) {
+        char title[512] = {};
+        GetWindowTextA(gameWindow, title, sizeof(title));
+        originalWindowTitle = title;
+        originalWindowTitleCaptured = true;
+    }
+
+    const std::string title = "Rayman 2 | AP Client v" + std::string(CLIENT_WORLD_VERSION_STRING)
+        + " | Host v" + hostVersion;
+    SetWindowTextA(gameWindow, title.c_str());
+}
+
+void restoreGameWindowTitle() {
+    if (originalWindowTitleCaptured && gameWindow != nullptr && IsWindow(gameWindow)) {
+        SetWindowTextA(gameWindow, originalWindowTitle.c_str());
+    }
+    gameWindow = nullptr;
+    originalWindowTitle.clear();
+    originalWindowTitleCaptured = false;
+}
+
+void handleWorldVersion(std::string data) {
+    // The APWorld sends [major, minor, patch]. Normalize the JSON array so
+    // stringstream can read the three version components.
+    std::replace(data.begin(), data.end(), '[', ' ');
+    std::replace(data.begin(), data.end(), ']', ' ');
+    std::replace(data.begin(), data.end(), ',', ' ');
+
+    std::stringstream hostVersionStream(data);
+    int hostMajor = 0;
+    int hostMinor = 0;
+    int hostPatch = 0;
+    if (!(hostVersionStream >> hostMajor >> hostMinor >> hostPatch)) {
+        MOD_Print("Could not read the host Rayman 2 APWorld version.");
+        return;
+    }
+
+    const std::string hostVersion = std::to_string(hostMajor) + "."
+        + std::to_string(hostMinor) + "." + std::to_string(hostPatch);
+    updateGameWindowTitle(hostVersion);
+
+    if (CLIENT_WORLD_VERSION[0] != hostMajor || CLIENT_WORLD_VERSION[1] != hostMinor) {
+        MOD_Print("Incompatible APWorld version! Host: %s, Client: %s. Update Rayman2AP.",
+            hostVersion.c_str(), CLIENT_WORLD_VERSION_STRING);
+    } else if (CLIENT_WORLD_VERSION[2] != hostPatch) {
+        MOD_Print("APWorld version difference. Host: %s, Client: %s. The client may not support all host features.",
+            hostVersion.c_str(), CLIENT_WORLD_VERSION_STRING);
+    }
+}
+
 /** Handles clearing cached item checks. */
 void handleItemClear() {
     lums = 0;
@@ -68,6 +147,7 @@ void handleItemClear() {
 void handleReset() {
     bool wasConnected = connected;
     connected = false;
+    restoreGameWindowTitle();
     deathLink = false;
     damageLink = false;
     endGoal = 1;
@@ -473,6 +553,7 @@ bool connect(std::string ip, std::string slot, std::string password) {
 
     connectStart = std::chrono::steady_clock::now();
     lastIp = ip;
+    updateGameWindowTitle("?");
     MOD_Print(("Attempting to connect to `" + ip + "` on slot `" + slot + "`...").c_str());
     AP_Init(ip.c_str(), "Rayman 2", slot.c_str(), password.c_str());
     AP_SetDeathLinkSupported(true);
@@ -494,6 +575,7 @@ bool connect(std::string ip, std::string slot, std::string password) {
     AP_RegisterSlotDataRawCallback("fragmented_lums", handleFragmentedLums);
     AP_RegisterSlotDataRawCallback("automatic_movement", handleAutomaticMovement);
     AP_RegisterSlotDataRawCallback("unlock_levels", handleUnlockLevels);
+    AP_RegisterSlotDataRawCallback("world_version", handleWorldVersion);
     AP_Start();
     return true;
 }
